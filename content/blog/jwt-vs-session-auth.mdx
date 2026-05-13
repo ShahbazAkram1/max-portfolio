@@ -1,0 +1,233 @@
+---
+title: "JWT vs Session Auth: A Practical Comparison"
+description: "Stateless JWTs or server-side sessions — which is right for your Spring Boot application? This post breaks down the security trade-offs, scalability implications, and implementation patterns."
+date: "2025-01-14"
+tags: ["Security", "Spring Security", "Authentication"]
+readTime: "5 min read"
+---
+
+## The Core Trade-off
+
+Authentication comes down to a single question: **where do you store state?**
+
+- **Session-based auth**: State lives on the server. The client holds only a session ID.
+- **JWT-based auth**: State lives in the token itself. The server holds nothing.
+
+Both approaches are valid — but each has distinct implications for security, scalability, and operational complexity.
+
+---
+
+## Session-Based Authentication
+
+The classic approach:
+
+1. User submits credentials.
+2. Server validates them, creates a session record in memory or a store like Redis.
+3. Server returns a `Set-Cookie` header with a session ID.
+4. Browser sends the cookie on subsequent requests.
+5. Server looks up the session ID to authenticate the request.
+
+### Spring Boot Implementation
+
+```java
+@Configuration
+@EnableWebSecurity
+public class SessionSecurityConfig {
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http
+            .sessionManagement(session -> session
+                .sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
+                .maximumSessions(1)
+                .sessionRegistry(sessionRegistry())
+            )
+            .formLogin(Customizer.withDefaults());
+        return http.build();
+    }
+
+    @Bean
+    public HttpSessionIdResolver sessionIdResolver() {
+        // Use header instead of cookie for API clients
+        return HeaderHttpSessionIdResolver.xAuthToken();
+    }
+}
+```
+
+For distributed deployments, externalize sessions to Redis:
+
+```java
+@EnableRedisHttpSession(maxInactiveIntervalInSeconds = 3600)
+@Configuration
+public class RedisSessionConfig {
+
+    @Bean
+    public LettuceConnectionFactory connectionFactory() {
+        return new LettuceConnectionFactory(
+            new RedisStandaloneConfiguration("redis-host", 6379)
+        );
+    }
+}
+```
+
+### Pros and Cons
+
+**Pros:**
+- Immediate revocation — delete the session and the user is logged out instantly.
+- Small cookie payload — only an opaque ID crosses the wire.
+- Mature, battle-tested in Spring Security.
+
+**Cons:**
+- Requires a shared session store for horizontal scaling.
+- Extra network hop for session lookup on every request.
+- Sticky sessions or Redis become infrastructure dependencies.
+
+---
+
+## JWT-Based Authentication
+
+JWTs encode claims directly in a signed token. The server issues the token; the client stores it (usually in memory or localStorage) and sends it in the `Authorization` header.
+
+```
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+```
+
+The server validates the signature and reads the claims — **no DB or cache lookup required**.
+
+### Spring Boot Implementation
+
+```java
+@Component
+public class JwtFilter extends OncePerRequestFilter {
+
+    private final JwtService jwtService;
+    private final UserDetailsService userDetailsService;
+
+    @Override
+    protected void doFilterInternal(
+        HttpServletRequest request,
+        HttpServletResponse response,
+        FilterChain filterChain
+    ) throws ServletException, IOException {
+
+        String authHeader = request.getHeader("Authorization");
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        String token = authHeader.substring(7);
+        String username = jwtService.extractUsername(token);
+
+        if (username != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+            UserDetails user = userDetailsService.loadUserByUsername(username);
+
+            if (jwtService.isTokenValid(token, user)) {
+                UsernamePasswordAuthenticationToken authToken =
+                    new UsernamePasswordAuthenticationToken(
+                        user, null, user.getAuthorities()
+                    );
+                authToken.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                SecurityContextHolder.getContext().setAuthentication(authToken);
+            }
+        }
+
+        filterChain.doFilter(request, response);
+    }
+}
+```
+
+```java
+@Service
+public class JwtService {
+
+    @Value("${jwt.secret}")
+    private String secretKey;
+
+    private static final long EXPIRATION_MS = 15 * 60 * 1000; // 15 minutes
+
+    public String generateToken(UserDetails userDetails) {
+        return Jwts.builder()
+            .subject(userDetails.getUsername())
+            .issuedAt(new Date())
+            .expiration(new Date(System.currentTimeMillis() + EXPIRATION_MS))
+            .signWith(getSignKey())
+            .compact();
+    }
+
+    public boolean isTokenValid(String token, UserDetails userDetails) {
+        return extractUsername(token).equals(userDetails.getUsername())
+            && !isTokenExpired(token);
+    }
+
+    private SecretKey getSignKey() {
+        return Keys.hmacShaKeyFor(Decoders.BASE64.decode(secretKey));
+    }
+}
+```
+
+### Access Tokens + Refresh Tokens
+
+Short-lived access tokens (15–60 minutes) paired with a longer-lived refresh token (7–30 days) is the standard pattern:
+
+```java
+@PostMapping("/auth/refresh")
+public ResponseEntity<TokenResponse> refresh(
+    @RequestBody RefreshRequest request
+) {
+    String refreshToken = request.getRefreshToken();
+
+    // Validate refresh token against DB (allows revocation)
+    RefreshTokenEntity stored = refreshTokenRepo
+        .findByToken(refreshToken)
+        .orElseThrow(() -> new InvalidTokenException("Invalid refresh token"));
+
+    if (stored.isRevoked() || stored.getExpiresAt().isBefore(Instant.now())) {
+        throw new InvalidTokenException("Refresh token expired or revoked");
+    }
+
+    UserDetails user = userDetailsService.loadUserByUsername(stored.getUsername());
+    String newAccessToken = jwtService.generateToken(user);
+    return ResponseEntity.ok(new TokenResponse(newAccessToken));
+}
+```
+
+### Pros and Cons
+
+**Pros:**
+- Stateless — scales horizontally without a shared session store.
+- Works well for microservices (service-to-service auth with signed tokens).
+- Self-contained claims reduce DB lookups.
+
+**Cons:**
+- **Revocation is hard.** A valid JWT cannot be invalidated before expiry without a blocklist (which re-introduces state).
+- Larger payload crosses the wire on every request.
+- Token theft is harder to detect and remediate quickly.
+- `localStorage` storage is vulnerable to XSS; `httpOnly` cookies mitigate this but add complexity.
+
+---
+
+## Which Should You Choose?
+
+| Scenario | Recommendation |
+|---|---|
+| Traditional web app (same-domain) | Session auth — simpler, safer, easier to revoke |
+| Stateless REST API consumed by mobile/SPA | JWT with short expiry + refresh token rotation |
+| Microservices (service-to-service) | JWT — stateless, portable across service boundaries |
+| Regulated industry (finance, health) | Session auth or JWT + blocklist for immediate revocation capability |
+| SSO across multiple services | JWT — ideal for propagating identity across service boundaries |
+
+---
+
+## My Recommendation
+
+For most Spring Boot REST APIs, I reach for **JWT with short-lived access tokens (15 min) and refresh token rotation** stored in an `httpOnly`, `Secure`, `SameSite=Strict` cookie — not localStorage.
+
+This gives you:
+- Scalable stateless auth for the access token.
+- Revocation capability on the refresh token (stored in DB, one row per user).
+- XSS protection via `httpOnly` cookies.
+
+Session auth remains the right call for monolithic web applications where immediate revocation is non-negotiable and horizontal scaling is managed.
+
+Don't treat this as a religious debate. Understand the trade-offs and pick the right tool for your specific threat model and infrastructure.

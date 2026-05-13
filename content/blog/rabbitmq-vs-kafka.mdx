@@ -1,0 +1,146 @@
+---
+title: "RabbitMQ vs Kafka: Which Should You Choose?"
+description: "A practical comparison of RabbitMQ and Apache Kafka for Java developers. Covers throughput, delivery guarantees, use cases, and when to reach for each in a microservices architecture."
+date: "2025-02-05"
+tags: ["Architecture", "Messaging", "Microservices"]
+readTime: "6 min read"
+---
+
+## The Short Answer
+
+- **Use RabbitMQ** when you need flexible routing, complex topologies, and per-message acknowledgment.
+- **Use Kafka** when you need high throughput, durable event logs, and the ability to replay messages.
+
+But the real answer is more nuanced. Let's dig in.
+
+---
+
+## Mental Models
+
+**RabbitMQ** is a **message broker**. Producers send messages to exchanges, exchanges route them to queues, and consumers pull from queues. Once a message is acknowledged, it's gone. It's designed around *transient task delivery*.
+
+**Kafka** is a **distributed log**. Producers append events to topics, and consumers read from offsets. Messages are retained for a configurable period and can be replayed. It's designed around *durable event streaming*.
+
+---
+
+## Key Differences
+
+| Feature | RabbitMQ | Kafka |
+|---|---|---|
+| Primary model | Message queue (push) | Distributed log (pull) |
+| Message retention | Until acknowledged | Time-based or size-based |
+| Replay | Not supported natively | Core feature |
+| Throughput | Moderate (~50k msg/s) | Very high (~1M+ msg/s) |
+| Ordering | Per-queue | Per-partition |
+| Routing | Flexible (exchanges, bindings) | Topic + partition key |
+| Consumer groups | Competing consumers | Parallel consumption with offsets |
+| Delivery guarantees | At-most/at-least/exactly-once | At-least/exactly-once (with config) |
+
+---
+
+## When to Use RabbitMQ
+
+### Task Queues
+
+RabbitMQ excels at distributing work across competing consumers. A pool of workers can each pull a job and independently acknowledge it.
+
+```java
+@RabbitListener(queues = "email.queue")
+public void processEmail(EmailTask task) {
+    emailService.send(task);
+    // Message auto-acked on method return
+}
+```
+
+### Complex Routing
+
+Need fanout, topic routing, or header-based routing? RabbitMQ's exchange model handles this elegantly with no custom code.
+
+```java
+rabbitTemplate.convertAndSend(
+    "order.exchange",
+    "order.placed.eu",   // routing key
+    orderEvent
+);
+```
+
+### Request-Reply Patterns
+
+RabbitMQ has built-in support for RPC-style request/reply using reply queues and correlation IDs. Kafka requires you to build this yourself.
+
+### Good Fit For
+
+- Email/SMS dispatch queues
+- Background job processing (image resizing, report generation)
+- Short-lived tasks that don't need replay
+- Microservices with complex routing topologies
+
+---
+
+## When to Use Kafka
+
+### Event Sourcing and Audit Logs
+
+Kafka's durable log is a natural fit for event sourcing. Every state change is an immutable event, and you can reconstruct current state by replaying from the beginning.
+
+```java
+@KafkaListener(topics = "order-events", groupId = "analytics-service")
+public void handleOrderEvent(OrderEvent event) {
+    analyticsStore.project(event);
+}
+```
+
+Because the topic is retained, the analytics service can start fresh and catch up from offset 0.
+
+### High-Throughput Pipelines
+
+Kafka can sustain millions of messages per second across partitions. RabbitMQ tops out much sooner, especially under load.
+
+### Multiple Independent Consumers
+
+Each Kafka consumer group maintains its own offset. Audit service, analytics service, and notification service can all read the same `order-placed` topic independently without contention.
+
+### Good Fit For
+
+- Event-driven architectures
+- Audit logging and compliance trails
+- Stream processing (with Kafka Streams or Flink)
+- Data pipelines feeding into data lakes
+- Anywhere you need to replay historical events
+
+---
+
+## Delivery Guarantees
+
+Both support at-least-once delivery. Exactly-once is harder:
+
+- **RabbitMQ**: Use publisher confirms + consumer acks. True exactly-once requires your consumer to be idempotent.
+- **Kafka**: Exactly-once semantics (EOS) are supported via transactional producers + consumer group offsets committed in the same transaction. Requires careful configuration.
+
+```java
+// Kafka exactly-once producer config
+props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
+props.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "payment-producer-1");
+```
+
+---
+
+## Operational Considerations
+
+| Aspect | RabbitMQ | Kafka |
+|---|---|---|
+| Ops complexity | Low — single broker is fine for moderate load | Higher — needs ZooKeeper or KRaft, multiple brokers for HA |
+| Cloud managed | AWS MQ, CloudAMQP | AWS MSK, Confluent Cloud |
+| Dead-letter queues | Built-in, intuitive | Requires custom setup |
+| Consumer lag monitoring | Management UI | Kafka consumer groups + external tools |
+
+---
+
+## My Take
+
+In practice, I've used both extensively:
+
+- **RabbitMQ** for Zone Delivery Service's notification dispatch — dead-letter queues, retry logic, and competing consumers made it a perfect fit for email/SMS routing.
+- **Kafka** (and analogous event streaming) for audit trails and analytics pipelines where replay and independent consumption were essential.
+
+If you're starting a new microservices project and you're not sure which to use: **start with RabbitMQ**. It's simpler to operate, has a lower learning curve, and covers most task queue use cases well. Introduce Kafka when you need its specific strengths — replay, high throughput, or event sourcing.

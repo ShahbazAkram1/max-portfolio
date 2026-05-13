@@ -1,0 +1,205 @@
+---
+title: "Designing Idempotent REST APIs in Spring Boot"
+description: "Idempotency is a critical property for building reliable APIs. Learn how to implement idempotent endpoints in Spring Boot using idempotency keys and database-backed deduplication."
+date: "2025-03-18"
+tags: ["Backend", "Spring Boot", "REST APIs"]
+readTime: "8 min read"
+---
+
+## What Is Idempotency?
+
+An HTTP operation is **idempotent** if making the same request multiple times produces the same result as making it once. This property is essential for building resilient distributed systems — especially in the face of network failures, client retries, and message redelivery.
+
+According to the HTTP spec:
+- `GET`, `HEAD`, `PUT`, and `DELETE` are naturally idempotent.
+- `POST` is **not** idempotent by default — it's your job to make it so.
+
+---
+
+## Why Idempotency Matters
+
+Imagine a payment service. A client submits a charge request, the server processes it, but the network drops before sending the response. The client retries — and now the customer is charged twice.
+
+Without idempotency guarantees, distributed systems are fragile. With them, you get:
+- **Safe retries** on transient failures
+- **Consistent behavior** across duplicate messages
+- **Auditability** — every operation is traceable by a unique key
+
+---
+
+## The Idempotency Key Pattern
+
+The standard approach is the **Idempotency Key** header. The client generates a unique key (a UUID) per logical operation and sends it with the request:
+
+```
+POST /api/v1/payments
+Idempotency-Key: 7f3a1b9e-4c2d-4e8f-a0b1-c3d4e5f67890
+Content-Type: application/json
+
+{ "amount": 5000, "currency": "USD", "customerId": "cust_123" }
+```
+
+The server:
+1. Checks if this key was already processed.
+2. If **yes** → return the cached response.
+3. If **no** → process the request, store the result against the key.
+
+---
+
+## Implementation in Spring Boot
+
+### Step 1: Database Schema
+
+```sql
+CREATE TABLE idempotency_keys (
+    key         VARCHAR(36)   PRIMARY KEY,
+    status      VARCHAR(20)   NOT NULL DEFAULT 'PROCESSING',
+    response    JSONB,
+    created_at  TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    expires_at  TIMESTAMPTZ   NOT NULL
+);
+
+CREATE INDEX idx_ik_expires ON idempotency_keys (expires_at);
+```
+
+### Step 2: Entity and Repository
+
+```java
+@Entity
+@Table(name = "idempotency_keys")
+public class IdempotencyRecord {
+
+    @Id
+    private String key;
+
+    @Enumerated(EnumType.STRING)
+    private Status status;
+
+    @Column(columnDefinition = "jsonb")
+    private String response;
+
+    private Instant createdAt;
+    private Instant expiresAt;
+
+    public enum Status { PROCESSING, COMPLETED, FAILED }
+}
+```
+
+```java
+public interface IdempotencyRepository extends JpaRepository<IdempotencyRecord, String> {
+
+    @Query("SELECT r FROM IdempotencyRecord r WHERE r.key = :key AND r.expiresAt > :now")
+    Optional<IdempotencyRecord> findValidKey(
+        @Param("key") String key,
+        @Param("now") Instant now
+    );
+}
+```
+
+### Step 3: Service Logic
+
+```java
+@Service
+@RequiredArgsConstructor
+public class PaymentService {
+
+    private final IdempotencyRepository idempotencyRepo;
+    private final PaymentProcessor processor;
+    private final ObjectMapper objectMapper;
+
+    @Transactional
+    public PaymentResponse charge(String idempotencyKey, PaymentRequest request) {
+
+        // 1. Check for existing record
+        Optional<IdempotencyRecord> existing =
+            idempotencyRepo.findValidKey(idempotencyKey, Instant.now());
+
+        if (existing.isPresent()) {
+            IdempotencyRecord record = existing.get();
+
+            if (record.getStatus() == PROCESSING) {
+                throw new ConflictException("Request still processing. Retry shortly.");
+            }
+
+            // Return cached response
+            return deserialize(record.getResponse(), PaymentResponse.class);
+        }
+
+        // 2. Reserve the key before processing
+        IdempotencyRecord record = new IdempotencyRecord();
+        record.setKey(idempotencyKey);
+        record.setStatus(PROCESSING);
+        record.setCreatedAt(Instant.now());
+        record.setExpiresAt(Instant.now().plus(24, HOURS));
+        idempotencyRepo.saveAndFlush(record);
+
+        // 3. Process the operation
+        try {
+            PaymentResponse response = processor.charge(request);
+
+            record.setStatus(COMPLETED);
+            record.setResponse(serialize(response));
+            idempotencyRepo.save(record);
+
+            return response;
+
+        } catch (Exception e) {
+            record.setStatus(FAILED);
+            idempotencyRepo.save(record);
+            throw e;
+        }
+    }
+}
+```
+
+### Step 4: Controller
+
+```java
+@PostMapping("/payments")
+public ResponseEntity<PaymentResponse> charge(
+    @RequestHeader("Idempotency-Key") @NotBlank String idempotencyKey,
+    @RequestBody @Valid PaymentRequest request
+) {
+    PaymentResponse response = paymentService.charge(idempotencyKey, request);
+    return ResponseEntity.ok(response);
+}
+```
+
+---
+
+## Handling Race Conditions
+
+If two concurrent requests arrive with the same key simultaneously, you need to prevent double processing. Options:
+
+1. **Database unique constraint** on `key` — the second insert will throw a `DataIntegrityViolationException`, which you can catch and retry the lookup.
+2. **Distributed lock via Redis** — acquire a lock on the key before the DB check.
+3. **SELECT FOR UPDATE** — lock the row during the check-then-act.
+
+For most use cases, the unique constraint approach is cleanest.
+
+---
+
+## Key Expiration
+
+Don't keep idempotency records forever. A 24–48 hour TTL is standard for payment APIs (matching typical client retry windows). Use a scheduled job to clean up expired records:
+
+```java
+@Scheduled(cron = "0 0 * * * *")
+@Transactional
+public void purgeExpiredKeys() {
+    idempotencyRepo.deleteByExpiresAtBefore(Instant.now());
+}
+```
+
+---
+
+## Summary
+
+| Concern | Solution |
+|---|---|
+| Duplicate detection | Idempotency Key header + DB lookup |
+| Concurrent requests | Unique constraint + conflict handling |
+| Key storage | Dedicated DB table with JSONB response cache |
+| Expiration | TTL column + scheduled purge job |
+
+Idempotency is not optional for any API that handles money, resource creation, or state mutations that should not be repeated. Build it in from the start.
